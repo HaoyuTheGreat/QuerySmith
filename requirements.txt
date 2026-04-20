@@ -1,0 +1,4 @@
+# ---- Core dependencies ----
+anthropic>=0.40.0              # Claude SDK with tool use
+google-cloud-bigquery>=3.25.0  # BQ client
+python-dotenv>=1.0.0           # loads .env into os.environ

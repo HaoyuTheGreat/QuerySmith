@@ -1,0 +1,24 @@
+# ==== Secrets — NEVER commit ====
+.env
+.env.local
+*-key.json
+*credentials*.json
+*service-account*.json
+
+# ==== Python ====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# ==== Virtual envs ====
+venv/
+.venv/
+env/
+
+# ==== IDE / OS ====
+.DS_Store
+.vscode/
+.idea/
+*.swp
