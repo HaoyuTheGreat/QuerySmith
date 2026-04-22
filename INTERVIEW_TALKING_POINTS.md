@@ -104,3 +104,35 @@ LLM 生成的 SQL 不可信。可能忘加 `LIMIT` 扫百万行的 `raw_swaps`�
 > together they close them."
 
 ---
+
+## 4. Engineering-complete ≠ Operationally-ready
+
+**观察（Observation）：**
+`exchange_wallets` 表已经建好、schema 定义清楚、pipeline 里的过滤逻辑
+（`ingest_wallets.py` 里 `cex_set = bq.fetch_exchange_wallet_addresses()`）
+也接进来了 —— 但表本身**目前是空的**。
+
+这不是"没做完"，是**工程和运营分属两个阶段**：
+- **Engineering work（工程工作）**：把系统的"结构"建起来 —— 表、接口、
+  过滤逻辑、上下游接线。一次性，可以版本控制。
+- **Operational work（运营工作）**：往系统里**喂具体的值** ——
+  比如手动加 Binance / Coinbase 的 hot wallet 地址。持续性，属于 runbook。
+
+**面试可以怎么讲：**
+> "There's a distinction I try to be explicit about: engineering completion
+> vs operational readiness. The exchange_wallets filter was engineering-complete
+> on day one — schema, query, pipeline hook all in place — but populating it
+> with known CEX addresses is an operational task that belongs in the runbook,
+> not the codebase. Confusing the two leads to two failure modes: you either
+> ship half-implemented code thinking 'the data will come', or you delay
+> shipping infrastructure waiting for data that doesn't exist yet. Separating
+> them lets you ship the engineering cleanly and treat data population as its
+> own track."
+
+**为什么值得讲：**
+- 显示你理解**生产系统生命周期（lifecycle）**，不是"代码写完就结束"的学生思维
+- 用简单的二元切分（engineering/operational）回答一个容易被问到的问题：
+  "你的项目看起来某某功能没数据，是没做完吗？" → "不，infra 完成了，
+  数据填充是 operational 不是 engineering"
+
+---

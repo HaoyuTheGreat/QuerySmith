@@ -16,6 +16,17 @@ load_dotenv()
 _LIMIT_PATTERN = re.compile(r"\blimit\s+\d+\b", re.IGNORECASE)
 
 
+def _format_field_type(field) -> str:
+    if field.fields:
+        inner = ", ".join(f"{f.name} {_format_field_type(f)}" for f in field.fields)
+        base = f"STRUCT<{inner}>"
+    else:
+        base = field.field_type
+    if field.mode == "REPEATED":
+        return f"ARRAY<{base}>"
+    return base
+
+
 class BQClient:
     def __init__(
         self,
@@ -31,26 +42,15 @@ class BQClient:
         self._client = bigquery.Client(project=self.project_id)
 
     def describe_table(self, table_name: str) -> str:
-        sql = f"""
-            SELECT column_name, data_type, description
-            FROM `{self.project_id}.{self.dataset}.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS`
-            WHERE table_name = @table_name
-            ORDER BY column_name
-        """
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ScalarQueryParameter("table_name", "STRING", table_name),
-            ]
-        )
-        rows = list(self._client.query(sql, job_config=job_config).result())
-
-        if not rows:
+        table_ref = f"{self.project_id}.{self.dataset}.{table_name}"
+        try:
+            table = self._client.get_table(table_ref)
+        except Exception:
             return f"Table `{table_name}` not found in dataset `{self.dataset}`."
 
-        lines = [f"Table: {self.project_id}.{self.dataset}.{table_name}", ""]
-        for r in rows:
-            desc = f" — {r.description}" if r.description else ""
-            lines.append(f"  {r.column_name}: {r.data_type}{desc}")
+        lines = [f"Table: {table_ref}", ""]
+        for field in table.schema:
+            lines.append(f"  {field.name}: {_format_field_type(field)}")
         return "\n".join(lines)
 
     def _ensure_limit(self, sql: str) -> str:
