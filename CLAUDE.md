@@ -48,21 +48,31 @@ assistant phrases its answers.
 
 ---
 
-## v1 MVP scope (current goal)
+## Roadmap (three-phase learning-oriented plan)
 
-**In scope:**
+**v1 — Bespoke agent (current goal)**
 - CLI REPL (`python cli.py`)
-- Claude API with tool use (agentic loop)
+- Anthropic SDK direct, Claude tool use (agentic loop)
 - Two tools: `describe_table`, `execute_sql`
 - Multi-turn conversation (history preserved)
 - Error recovery (failed SQL → Claude sees error → retries, with max_iterations cap)
 - Read-only BigQuery access (see security below)
 
-**Out of scope for v1 (planned for v2):**
-- RAG over DesignDoc / business definitions
-- Vector DB integration
-- Streamlit UI
+**v2 — RAG layer**
+- RAG over DesignDoc / business definitions / smart-wallet domain glossary
+- Vector DB integration (likely Chroma or pgvector, TBD)
+- Streamlit UI (optional)
+
+**v3 — Refactor to MCP server**
+- Expose the same tools (`describe_table`, `execute_sql`) as an **MCP server** (Anthropic's Model Context Protocol, JSON-RPC 2.0)
+- v1's bespoke agent becomes one of many possible clients; Claude Desktop / other MCP-compatible clients can also connect
+- Portfolio value: shows awareness of 2024 open standards, not just proprietary SDK usage
+
+**Why this order:** build fundamentals first (tool use loop, prompt engineering, error recovery) on a hand-rolled agent, then layer on retrieval, then generalize to the open protocol. Jumping straight to MCP would skip the learning.
+
+**Out of scope entirely:**
 - Authentication / multi-user support
+- Write access to BigQuery (non-negotiable, see security below)
 
 ---
 

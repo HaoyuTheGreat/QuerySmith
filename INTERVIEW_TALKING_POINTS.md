@@ -66,3 +66,41 @@ unit test** —— 这是 smoke test 的设计哲学。
 > panic-rotate keys later."
 
 ---
+
+## 3. `bq_client.py`：单一瓶颈 + 分层 guardrails
+
+**决策（Decision）：**
+把 `google-cloud-bigquery` SDK 包进 `BQClient` 类，作为所有 BQ 调用
+的**单一瓶颈（single chokepoint）**，强制两类 guardrail：
+1. **Query timeout** —— 服务端 + 客户端双层
+2. **Row cap** —— SQL 层自动注入 LIMIT + 结果层循环截断双层
+
+**为什么（Why）：**
+LLM 生成的 SQL 不可信。可能忘加 `LIMIT` 扫百万行的 `raw_swaps`，可能写
+笛卡尔积跑几分钟不收手，可能让 agent loop 因为某次慢查询整个吊死。
+把防护栏集中在**一个文件、一个类**里，保证"所有 BQ 流量都走同样的规则"——
+而不是散在各个调用点、容易漏一处就破功。
+
+**设计原则（Design principles）：**
+
+- **Wrapper pattern（包装器模式）**：底层 SDK 功能全但"锋利"，包一层后
+  只暴露我允许的接口。将来想换成 Snowflake、或者加审计日志（audit log）
+  都只改这一个文件。
+
+- **Defense in depth 的两个维度：**
+  - **Timeout：** server-side (`job_timeout_ms`) 控制 GCP 端**资源消耗**
+    —— BQ 会真的 abort job、停止计费；client-side (`.result(timeout=...)`)
+    控制 Python 端**阻塞时间** —— 网络挂了也不会无限等。
+  - **Row cap：** SQL `LIMIT` 控制 BigQuery **扫描字节数**（billing 层，
+    BQ 按扫描量而不是返回量计费）；结果截断控制 Python **内存**（stability 层）。
+  - 每一层解决**不同的失败模式**，单独都不够。
+
+**面试可以怎么讲：**
+> "I wrapped the BQ SDK in a BQClient class — a single chokepoint for all DB
+> calls. Guardrails are layered: query timeout on both server and client,
+> and row cap as both injected SQL LIMIT and result-level truncation. Each
+> layer solves a different failure mode — the SQL LIMIT controls billing
+> (bytes scanned); result truncation controls memory. Either alone has holes;
+> together they close them."
+
+---
