@@ -136,3 +136,142 @@ LLM 生成的 SQL 不可信。可能忘加 `LIMIT` 扫百万行的 `raw_swaps`�
   数据填充是 operational 不是 engineering"
 
 ---
+
+## 5. Agentic loop + self-healing via `is_error` flag
+
+**决策（Decision）：**
+Agent 的核心不是 single-shot LLM 调用，而是一个 **while loop**：每轮看 Claude 的
+`stop_reason` —— `end_turn` 退出、`tool_use` 调工具把结果喂回、其他 abort。
+工具结果带 `is_error: bool`，让 Claude 看到错误自己重写 SQL 重试。
+
+**为什么（Why）：**
+Text-to-SQL 最大的痛点是 **LLM 生成的 SQL 会错** —— 列名拼错、语法冲突
+（比如 `QUALIFY ROW_NUMBER()` 和 `AVG()` 放在同一层 SELECT 就会冲突）。
+single-shot 调用碰到这种情况就是死路。Agentic loop 让 Claude 把 BQ 的原始
+报错作为下一轮输入，**自己决定怎么修**。
+
+**实测观察到的 self-heal 案例：**
+问 "average win rate across all wallets" 时：
+- **Iter 1 SQL**：`SELECT AVG(win_rate) ... QUALIFY ROW_NUMBER(...)`
+  → BQ 报错：`PARTITION BY expression references column wallet_id which is
+  neither grouped nor aggregated`（aggregate 把 `wallet_id` 压没了，
+  QUALIFY 找不到它）
+- **Iter 2 SQL**：重构成 CTE 先取 latest classification 再 AVG → 成功
+
+另一次跑 Claude 用的是 subquery 写法，**同一个错两种修法** —— 说明 LLM 是
+non-deterministic 的，但语义等价、结果一致。
+
+**设计原则：**
+- **Don't swallow errors（不藏错误）**：把原始 BQ 报错透传回 Claude，
+  `is_error=True` 作为信号。`try/except` 里 `return str(e)` 就行，不需要
+  美化 —— Claude 自己看得懂原始报错，美化反而丢细节。
+- **max_iterations 兜底**：不相信"Claude 总能修好"，设 10 轮上限防止
+  无限循环烧 token。
+- **区分"代码能恢复的错"和"人该介入的错"**：SQL 错 → loop 吃下去自愈；
+  API 配额 / 网络错 → 直接抛出给 CLI 层，让用户知道是外部问题。
+
+**面试可以怎么讲：**
+> "The agent loop is the core of self-correction. Instead of a single API call,
+> I keep dispatching tools and feeding results back until Claude says end_turn
+> or I hit max_iterations. BigQuery errors pass back with `is_error=True` —
+> Claude reads the raw error text and rewrites the SQL next iteration. I watched
+> it fail on a QUALIFY/aggregate conflict and recover with a CTE, completely
+> unprompted. No retry logic from me — the retry behavior comes from the model."
+
+---
+
+## 6. Multi-turn context persistence（多轮对话持久化）
+
+**决策（Decision）：**
+CLI 在 `main()` 里维护一个 `messages: list` 局部变量，每轮 `run_agent` 把新的
+user message、Claude 的 response、tool_use + tool_result 都追加进去，下一轮
+整个列表再传给 API。全程保留完整对话历史。
+
+**为什么（Why）：**
+真实用户不会每句话都重复完整指代：
+```
+Q1: How many wallets do you have? → 341
+Q2: Which one has the highest PnL?         ← "one" = wallets
+Q3: Give me the ones marked as market_maker ← "the ones" = wallets
+```
+
+"which one" / "the ones" 都是**代词指代（pronoun resolution）**，必须有上下文。
+Claude 的 API 是 **stateless** 的 —— 如果每轮传 `messages=[]` 重置，Q2 就相当于
+"which one" 这句话没有任何 context，要么瞎猜要么要求澄清。
+
+**实测观察：**
+T2 / T3 中 Claude **正确解析了所有代词**，直接出结果，没要求澄清。完全靠
+`messages` 历史。
+
+**设计原则：**
+- **Stateful conversation layer, stateless model**：LLM API 永远 stateless，
+  conversation state 放在客户端（我们的 `messages` 列表）。
+- **State 归属要明确**：v1 存在 `main()` 局部变量里 —— session 级，进程退出就丢。
+  v2 可以持久化到 SQLite；v3 上 Redis。**存哪里是渐进的，存不存是必须的**。
+
+**代价（trade-off）：**
+每轮都要 resend 完整历史 → **input tokens 累积膨胀**。本次 session 实测：
+```
+T1 input:  5,297 tokens  (baseline)
+T2 input:  7,414 tokens  (+40%)
+T3 input: 19,131 tokens  (+160%  ← T2 的大表格进了历史)
+```
+对话越长越贵 —— 这是 multi-turn 架构的**固有代价**，不是 bug。v2 要加
+sliding-window trimming 或 summarization 来控制膨胀。
+
+**面试可以怎么讲：**
+> "I keep conversation state client-side in a Python list. The Anthropic API is
+> stateless — every call I re-send the full history so Claude can resolve
+> pronouns like 'which one' or 'the ones'. In testing, a 3-turn session hit 4×
+> the input tokens on turn 3 vs turn 1 because the history compounded. In v2
+> I'd add sliding-window trimming above some token threshold — accept that
+> older turns are less relevant than recent ones."
+
+---
+
+## 7. Cost observability + token compounding
+
+**决策（Decision）：**
+`run_agent` 返回的 `usage` dict 里带 `cost_usd`（用模块级 pricing 常量计算）。
+CLI 在每轮打印 per-turn cost + session 累计 cost。退出时打印 final summary。
+
+**为什么（Why）：**
+LLM 应用有个反直觉的成本特性：**每轮成本不固定**。传统 API 按次收费可预测，
+LLM 按 token 收费，而 token 用量取决于 5 个变量：
+1. System prompt 大小（固定，~1100 tokens）
+2. 用户问题本身
+3. **历史消息累积**（multi-turn 的大杀器）
+4. Tool 结果长度（1000 行 vs 10 行的 JSON）
+5. Self-heal 的迭代次数
+
+没有 observability，**上线前没人能预估月度成本** —— 这是 LLM 项目常见的
+"demo 很便宜、生产账单失控"的直接原因。
+
+**设计原则：**
+- **Observable by default**：成本数据跟功能一起出，不是事故后补的。就像
+  给 web app 加 structured logging，不是等故障了才加。
+- **Pricing constants 模块级 + 单点修改**：`INPUT_PRICE_PER_MTOK = 3.00`
+  在 `agent.py` 顶部，模型价格变了只改一行。不散落在 `run_agent` 内部。
+- **Tokens + USD 都打印**：tokens 是原生数据（调试用）、USD 是人类直觉
+  （决策用）。缺一都不够好。
+
+**本次 session 实测数据：**
+```
+T1: iters=2, cost=$0.0177  (basic count)
+T2: iters=2, cost=$0.0354  (top 10 table)
+T3: iters=3, cost=$0.0782  (market_maker filter + silent self-heal)
+Total: 3 turns, $0.1313
+```
+T3 贵在两个维度叠加：**input tokens 多**（历史累积）+ **iters 多**（self-heal）。
+每一个维度都是 agentic 架构的代价可视化。
+
+**面试可以怎么讲：**
+> "I instrumented cost tracking from day one — per-turn and cumulative USD
+> printed after every response. LLM apps need this because cost depends on
+> prompt size, conversation history, tool result size, and self-heal iterations
+> — none of which are fixed. Without visibility, you can't capacity-plan or
+> catch regressions where a model starts burning more tokens than expected.
+> For v1, printing is enough; in production I'd pipe this into Datadog or
+> structured logs."
+
+---
